@@ -81,7 +81,6 @@
     "@vitest/coverage-v8": "^5.0.3",
     "ajv": "^8.18.0",
     "ajv-formats": "^3.0.1",
-    "chalk": "^5.4.1",
     "esbuild": "^0.28.1",
     "ink": "^8.0.0",
     "ink-select-input": "^6.0.0",
