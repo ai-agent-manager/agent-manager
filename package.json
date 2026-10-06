@@ -87,7 +87,6 @@
     "ink-spinner": "^5.0.0",
     "ink-testing-library": "^4.0.0",
     "ink-text-input": "^6.0.0",
-    "meow": "^13.2.0",
     "oxlint": "^1.71.0",
     "react": "^19.3.0",
     "tsx": "^4.19.0",
