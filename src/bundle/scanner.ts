@@ -1,11 +1,11 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { ErrorObject } from 'ajv/dist/2020.js';
 import { parseFrontmatter, type AssetConfig } from '../lib/frontmatter.js';
+import { packagePath } from '../lib/package-root.js';
 import type { AgentManifestEntry, AgentDependencies } from './manifest.js';
 import type { SkillSourcePin } from './skill-source.js';
 
@@ -13,14 +13,7 @@ import type { SkillSourcePin } from './skill-source.js';
 // Schema validation setup
 // ---------------------------------------------------------------------------
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Load the JSON Schema from the schemas/ directory at the package root.
-// In the compiled output (dist/bundle/scanner.js) the schema is at
-// ../../schemas/rovo-agent.schema.json relative to the .js file.
-// In the source (src/bundle/scanner.ts) it's also ../../schemas/.
-const schemaPath = path.resolve(__dirname, '../../schemas/rovo-agent.schema.json');
+const schemaPath = packagePath('schemas', 'rovo-agent.schema.json');
 const schema = JSON.parse(readFileSync(schemaPath, 'utf-8'));
 
 const ajv = new Ajv2020({ allErrors: true });
@@ -278,6 +271,7 @@ function normaliseBeforeValidation(data: Record<string, unknown>): string[] {
 export async function parseRovoAgentYaml(
   yamlContent: string,
   baseDir: string = process.cwd(),
+  onWarning?: (warning: string) => void,
 ): Promise<RovoAgentConfig> {
   const data = parseYaml(yamlContent);
 
@@ -291,6 +285,11 @@ export async function parseRovoAgentYaml(
     });
     throw new RovoAgentValidationError(errors);
   }
+
+  // Capture warnings before resolving file references yields to another parser.
+  // lastParseWarnings remains available for legacy callers, but scanners do not
+  // read shared state after awaiting this function.
+  lastParseWarnings.forEach((warning) => onWarning?.(warning));
 
   return resolveFileRefs(data as RovoAgentConfigRaw, baseDir);
 }
@@ -452,7 +451,9 @@ async function resolveFileRefs(
 export async function scanBundle(
   bundleDir: string,
   manifestAgents?: AgentManifestEntry[],
+  opts?: { onWarning?: (warning: string) => void },
 ): Promise<BundleContents> {
+  const onWarning = opts?.onWarning ?? ((warning: string) => process.stderr.write(`[warn] ${warning}\n`));
   const skills: SkillInfo[] = [];
   const rovoAgents: RovoAgentInfo[] = [];
   const agents: AgentInfo[] = [];
@@ -530,14 +531,8 @@ export async function scanBundle(
     if (hasRovoConfig) {
       try {
         const raw = await readFile(rovoConfigPath, 'utf-8');
-        const config = await parseRovoAgentYaml(raw, dirPath);
-
-        // Surface any normalisation warnings
-        if (lastParseWarnings.length > 0) {
-          for (const w of lastParseWarnings) {
-            process.stderr.write(`[warn] ${entry.name}/rovo-agent.yaml: ${w}\n`);
-          }
-        }
+        const config = await parseRovoAgentYaml(raw, dirPath,
+          (warning) => onWarning(`${entry.name}/rovo-agent.yaml: ${warning}`));
 
         const knowledgeBaseFiles = await scanKnowledgeBase(dirPath);
 
@@ -552,7 +547,7 @@ export async function scanBundle(
       } catch (err) {
         // Log the error so authors can diagnose why an agent was skipped
         const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[warn] Skipping ${entry.name}/rovo-agent.yaml: ${msg}\n`);
+        onWarning(`Skipping ${entry.name}/rovo-agent.yaml: ${msg}`);
       }
     }
   }

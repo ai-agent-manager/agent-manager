@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, mkdir, writeFile, readlink, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readlink, readFile, readdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { ClaudeCodeProvisioner } from "../../../src/provisioners/ClaudeCodeProvisioner.js";
@@ -333,6 +333,52 @@ describe("SkillProvisioner (repo scope)", () => {
 
       expect(clashes.get("x~test-skill")).toEqual(["my-notes"]);
       expect(clashes.has("y~test-skill")).toBe(false);
+    });
+  });
+
+  describe("unrecorded links", () => {
+    let originalHome: { HOME?: string; USERPROFILE?: string };
+
+    beforeEach(async () => {
+      originalHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+      process.env.HOME = path.join(tmpDir, "home");
+      process.env.USERPROFILE = path.join(tmpDir, "home");
+    });
+
+    afterEach(() => {
+      process.env.HOME = originalHome.HOME;
+      process.env.USERPROFILE = originalHome.USERPROFILE;
+    });
+
+    const linkedSkillMd = () => path.join(repoRoot, ".claude", "skills", "test-skill", "SKILL.md");
+
+    it("replaces a link into agentman's cache whose install record was lost", async () => {
+      const cachedSkill = path.join(tmpDir, "home", ".agentman", "bundles", "old", "test-skill");
+      await mkdir(cachedSkill, { recursive: true });
+      await writeFile(path.join(cachedSkill, "SKILL.md"), "# Test Skill");
+      await mkdir(path.join(repoRoot, ".claude", "skills"), { recursive: true });
+      await symlink(cachedSkill, path.join(repoRoot, ".claude", "skills", "test-skill"));
+
+      const prov = new ClaudeCodeProvisioner({ scope: "repo", repoRoot });
+      const result = await prov.install([getSkillInfo()], "v1");
+
+      expect(result.errors).toHaveLength(0);
+      expect(await readFile(linkedSkillMd(), "utf8")).toBe("# Test Skill");
+    });
+
+    it("still refuses to replace a link to the user's own folder", async () => {
+      const personalSkill = path.join(tmpDir, "my-code", "test-skill");
+      await mkdir(personalSkill, { recursive: true });
+      await writeFile(path.join(personalSkill, "SKILL.md"), "PERSONAL");
+      await mkdir(path.join(repoRoot, ".claude", "skills"), { recursive: true });
+      await symlink(personalSkill, path.join(repoRoot, ".claude", "skills", "test-skill"));
+
+      const prov = new ClaudeCodeProvisioner({ scope: "repo", repoRoot });
+      const result = await prov.install([getSkillInfo()], "v1");
+
+      expect(result.installed).toHaveLength(0);
+      expect(result.errors[0].error).toContain("not installed by agentman");
+      expect(await readFile(linkedSkillMd(), "utf8")).toBe("PERSONAL");
     });
   });
 });

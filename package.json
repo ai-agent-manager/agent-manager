@@ -1,6 +1,6 @@
 {
   "name": "@ai-agent-manager/cli",
-  "version": "1.23.1",
+  "version": "1.24.0",
   "description": "Agent Manager - install and manage AI agent skills and Rovo agents",
   "type": "module",
   "bin": {
@@ -15,18 +15,31 @@
   ],
   "scripts": {
     "dev": "tsx src/index.tsx",
+    "dev:ui": "tsx scripts/dev-ui.ts",
+    "preview:ui": "tsx src/index.tsx ui --no-open",
+    "build:web-ui": "npm run build --prefix web-ui && node scripts/copy-web-ui.mjs",
+    "capture-banner": "node scripts/capture-banner.mjs",
+    "capture-icon-letter": "node scripts/capture-icon-letter.mjs",
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
-    "build": "tsc",
+    "build": "node scripts/build.mjs",
     "build:chrome-extension": "npm run build:crx --prefix chrome-extension && mkdir -p assets && cp chrome-extension/dist/agentman.crx assets/agentman.crx",
     "prepack": "node scripts/prepack.mjs",
     "postpack": "node scripts/postpack.mjs",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "prepublishOnly": "npm ci --prefix web-ui && npm run build:web-ui && npm run typecheck && npm test && npm run build",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "test:web-ui": "npm test --prefix web-ui",
+    "test:browser:smoke": "node --import tsx tests/browser/ui-smoke.ts",
+    "test:browser:auth": "node --import tsx tests/browser/ui-auth-smoke.ts",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node scripts/check-ui-imports.mjs && tsc --noEmit",
     "lint": "oxlint",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test --config playwright.config.ts",
+    "test:e2e:pack": "playwright test --config playwright.config.ts packaged.spec.ts",
+    "typecheck:integration": "tsc --project tsconfig.tests.json",
     "docs": "./scripts/docs.sh",
     "docs:build": "./scripts/docs.sh build"
   },
@@ -51,40 +64,48 @@
     "url": "https://github.com/ai-agent-manager/agent-manager.git"
   },
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.19.0"
   },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "@napi-rs/keyring": "^1.3.0",
+    "@napi-rs/keyring": "^2.1.0"
+  },
+  "devDependencies": {
+    "@babel/parser": "^7.29.12",
+    "@types/node": "^22",
+    "@types/react": "^19.3.0",
+    "@types/yauzl": "3.4.0",
+    "@vitest/coverage-v8": "^5.0.3",
     "ajv": "^8.18.0",
     "ajv-formats": "^3.0.1",
     "chalk": "^5.4.1",
-    "ink": "^5.1.0",
+    "esbuild": "^0.28.1",
+    "ink": "^8.0.0",
     "ink-select-input": "^6.0.0",
     "ink-spinner": "^5.0.0",
+    "ink-testing-library": "^4.0.0",
     "ink-text-input": "^6.0.0",
     "meow": "^13.2.0",
-    "react": "^18.3.1",
+    "oxlint": "^1.71.0",
+    "react": "^19.3.0",
+    "tsx": "^4.19.0",
+    "typescript": "^7.0.2",
+    "undici": "^8.13.1",
+    "vite": "^8.3.3",
+    "vitest": "^5.0.3",
     "yaml": "^2.7.1",
     "yauzl": "3.4.0",
     "zip-lib": "1.4.0"
   },
-  "devDependencies": {
-    "@types/node": "^22",
-    "@types/react": "^18.3.18",
-    "@types/yauzl": "3.4.0",
-    "@vitest/coverage-v8": "^3.2.7",
-    "ink-testing-library": "^4.0.0",
-    "oxlint": "^1.71.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.7.0",
-    "vite": "^7.3.2",
-    "vitest": "^3.1.0"
-  },
   "optionalDependencies": {
     "playwright": "^1.61.1"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./ui-server": "./dist/ui-server/index.js",
+    "./package.json": "./package.json"
   }
 }

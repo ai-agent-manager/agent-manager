@@ -1,3 +1,4 @@
+import { withMutation } from '../lib/mutation.js';
 import { canonicaliseContentRoot, downloadBundle } from '../bundle/downloader.js';
 import { extractBundle } from '../bundle/extractor.js';
 import { importLocalBundle } from '../bundle/importer.js';
@@ -7,6 +8,8 @@ import { setCurrentBundle } from '../bundle/cache.js';
 import {
   buildSourcePin,
   bundleSourceKey,
+  deriveRepoNamespace,
+  flattenNamespace,
   isRepoSource,
   isBundleSource,
   resolveSkillSource,
@@ -14,11 +17,13 @@ import {
   buildLinkName,
   type SkillSource,
   type SkillSourcePin,
+  type GitCloneSkillSource,
 } from '../bundle/skill-source.js';
 import { downloadRepoArchive } from '../bundle/repo-downloader.js';
 import { scanRepoForSkills } from '../bundle/repo-scanner.js';
 import { downloadArtefact } from '../bundle/artefact-downloader.js';
 import { scanArtefactForSkills } from '../bundle/artefact-scanner.js';
+import { importGitSkills } from '../discovery/git-importer.js';
 import type { SkillInfo, AgentInfo } from '../bundle/scanner.js';
 import type { InstallScope } from '../config/scopes.js';
 import type { AgentDependencies } from '../bundle/manifest.js';
@@ -39,7 +44,13 @@ async function resolveInstallBearer(
   return bearerToken;
 }
 
-export interface InstallFromRepoOpts {
+interface InstallGuard {
+  beforeInstall?: () => Promise<void>;
+  /** Aborts network acquisition when the owning job is cancelled or the server drains. */
+  signal?: AbortSignal;
+}
+
+export interface InstallFromRepoOpts extends InstallGuard {
   repoUrl: string;
   ref?: string;
   skillNames?: string[];
@@ -49,7 +60,15 @@ export interface InstallFromRepoOpts {
   forceUpdate?: boolean;
 }
 
-export interface InstallFromArtefactOpts {
+export interface InstallFromGitCloneOpts extends InstallGuard {
+  repoUrl: string;
+  skillNames?: string[];
+  scope: InstallScope;
+  toolId: string;
+  repoRoot?: string;
+}
+
+export interface InstallFromArtefactOpts extends InstallGuard {
   artefactUrl: string;
   sha256?: string;
   scope: InstallScope;
@@ -60,7 +79,7 @@ export interface InstallFromArtefactOpts {
   bearerToken?: string;
 }
 
-export interface InstallFromBundleOpts {
+export interface InstallFromBundleOpts extends InstallGuard {
   /** Content root, or a local bundle directory path. */
   bundleUrl: string;
   /**
@@ -102,7 +121,7 @@ export async function installFromRepo(opts: InstallFromRepoOpts): Promise<Instal
 
   const source = await resolveRepoSource(repoUrl, ref);
   const token = process.env.GITHUB_TOKEN;
-  const { extractDir } = await downloadRepoArchive(source, { forceUpdate, token });
+  const { extractDir } = await downloadRepoArchive(source, { forceUpdate, token, ...(opts.signal ? { signal: opts.signal } : {}) });
   const scanResult = await scanRepoForSkills(extractDir, source);
 
   const available = new Map(scanResult.skills.map((s) => [s.dirName, s]));
@@ -110,7 +129,37 @@ export async function installFromRepo(opts: InstallFromRepoOpts): Promise<Instal
   const sourcePin = buildSourcePin(source);
   const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
   const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
-  const result = await provisioner.install(toInstall, '', sourcePin);
+  const result = await withMutation(async () => {
+    await opts.beforeInstall?.();
+    return provisioner.install(toInstall, '', sourcePin);
+  });
+
+  return { toolId, result, sourcePin, bundleVersion: '' };
+}
+
+/**
+ * Clone a git remote and install the requested skills for one tool.
+ *
+ * Unlike installFromRepo (GitHub archive download via the REST API), this
+ * shallow-clones with the `git` CLI, so it works for any remote the caller's
+ * git/SSH config can reach — not only github.com. Used for discovery `git`
+ * sources and for updating skills pinned from one.
+ */
+export async function installFromGitClone(opts: InstallFromGitCloneOpts): Promise<InstallOperationResult> {
+  const { repoUrl, skillNames, scope, toolId } = opts;
+
+  const cacheKey = flattenNamespace(deriveRepoNamespace(repoUrl));
+  const { skills } = await importGitSkills(repoUrl, cacheKey);
+
+  const available = new Map(skills.map((s) => [s.dirName, s]));
+  const toInstall = selectSkills(available, skillNames);
+  const sourcePin = buildSourcePin({ type: 'git-clone', repoUrl, installLayout: 'namespaced' });
+  const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
+  const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
+  const result = await withMutation(async () => {
+    await opts.beforeInstall?.();
+    return provisioner.install(toInstall, '', sourcePin);
+  });
 
   return { toolId, result, sourcePin, bundleVersion: '' };
 }
@@ -126,6 +175,7 @@ export async function installFromArtefact(opts: InstallFromArtefactOpts): Promis
   const download = await downloadArtefact(artefactSource, {
     forceUpdate,
     bearerToken: opts.bearerToken,
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   const scanResult = await scanArtefactForSkills(download.extractDir, artefactSource);
 
@@ -136,7 +186,10 @@ export async function installFromArtefact(opts: InstallFromArtefactOpts): Promis
   });
   const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
   const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
-  const result = await provisioner.install(scanResult.skills, '', sourcePin);
+  const result = await withMutation(async () => {
+    await opts.beforeInstall?.();
+    return provisioner.install(scanResult.skills, '', sourcePin);
+  });
 
   return { toolId, result, sourcePin, bundleVersion: '' };
 }
@@ -161,11 +214,11 @@ export async function installFromBundle(opts: InstallFromBundleOpts): Promise<In
   // happens to sit on a git host.
   const source: Extract<SkillSource, { type: 'bundle' }> = sourceName
     ? {
-        type: 'bundle',
-        baseUrl: canonicaliseContentRoot(bundleUrl),
-        sourceName,
-        installLayout: 'namespaced',
-      }
+      type: 'bundle',
+      baseUrl: canonicaliseContentRoot(bundleUrl),
+      sourceName,
+      installLayout: 'namespaced',
+    }
     : await resolveSkillSourceStrict(bundleUrl, 'bundle');
 
   let bundleVersion: string;
@@ -174,10 +227,10 @@ export async function installFromBundle(opts: InstallFromBundleOpts): Promise<In
   if (source.baseUrl) {
     const sourceKey = sourceName ? bundleSourceKey(sourceName) : undefined;
     const bearer = await resolveInstallBearer(authSession, bearerToken);
-    const { zipPath } = await downloadBundle(source.baseUrl, requestedVersion, bearer, sourceKey);
+    const { zipPath } = await downloadBundle(source.baseUrl, requestedVersion, bearer, sourceKey, ...(opts.signal ? [{ signal: opts.signal }] : []));
     const extracted = await extractBundle(
       zipPath,
-      sourceKey ? { sourceKey, contentRoot: source.baseUrl } : undefined,
+      sourceKey ? { sourceKey, contentRoot: source.baseUrl } : { contentRoot: source.baseUrl },
     );
     bundleVersion = extracted.manifest.version;
     // Only the version-keyed cache backs the `current` symlink; pointing it at a
@@ -197,7 +250,10 @@ export async function installFromBundle(opts: InstallFromBundleOpts): Promise<In
   const sourcePin = buildSourcePin(source, bundleVersion);
   const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
   const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
-  const result = await provisioner.install(toInstall, bundleVersion, sourcePin);
+  const result = await withMutation(async () => {
+    await opts.beforeInstall?.();
+    return provisioner.install(toInstall, bundleVersion, sourcePin);
+  });
 
   return { toolId, result, sourcePin, bundleVersion };
 }
@@ -217,10 +273,12 @@ export interface InstallResolvedSkillsOpts {
 }
 
 export async function installResolvedSkills(opts: InstallResolvedSkillsOpts): Promise<InstallResult> {
-  const { skills, toolId, scope, bundleVersion, existingSkills } = opts;
-  const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
-  const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
-  return provisioner.install(skills, bundleVersion ?? '', undefined, { existing: existingSkills });
+  return withMutation(async () => {
+    const { skills, toolId, scope, bundleVersion, existingSkills } = opts;
+    const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
+    const provisioner = createSkillProvisioner(toolId, scope, repoRoot);
+    return provisioner.install(skills, bundleVersion ?? '', undefined, { existing: existingSkills });
+  });
 }
 
 /**
@@ -253,6 +311,12 @@ export interface InstallResolvedAgentsOpts {
 export async function installResolvedAgents(
   opts: InstallResolvedAgentsOpts,
 ): Promise<InstallResult> {
+  // One mutation covers the dependency skills and the agents, so a concurrent
+  // operation never observes the skills without the agent that needs them.
+  return withMutation(() => installResolvedAgentsLocked(opts));
+}
+
+async function installResolvedAgentsLocked(opts: InstallResolvedAgentsOpts): Promise<InstallResult> {
   const { agents, toolId, scope, bundleVersion } = opts;
   const repoRoot = await resolveRepoRoot(scope, opts.repoRoot);
   const provisioner = createAgentProvisioner(toolId, scope, repoRoot);
@@ -522,18 +586,19 @@ export async function findExistingSkillConflicts(opts: {
  * before confirming.
  */
 export async function acquireSource(
-  source: SkillSource,
+  source: Exclude<SkillSource, GitCloneSkillSource>,
   opts: {
     sha256?: string;
     bundleVersion?: string;
     forceUpdate?: boolean;
     bearerToken?: string;
+    signal?: AbortSignal;
     authSession?: AuthSession;
   } = {},
 ): Promise<AcquireResult> {
   if (isRepoSource(source)) {
     const token = process.env.GITHUB_TOKEN;
-    const { extractDir } = await downloadRepoArchive(source, { forceUpdate: opts.forceUpdate, token });
+    const { extractDir } = await downloadRepoArchive(source, { forceUpdate: opts.forceUpdate, token, ...(opts.signal ? { signal: opts.signal } : {}) });
     const scanResult = await scanRepoForSkills(extractDir, source);
     return {
       skills: scanResult.skills,
@@ -547,6 +612,7 @@ export async function acquireSource(
     const bearer = await resolveInstallBearer(opts.authSession, opts.bearerToken);
     const download = await downloadArtefact(artefactSource, {
       forceUpdate: opts.forceUpdate,
+      ...(opts.signal ? { signal: opts.signal } : {}),
       bearerToken: bearer,
     });
     const scanResult = await scanArtefactForSkills(download.extractDir, artefactSource);
@@ -569,10 +635,11 @@ export async function acquireSource(
       opts.bundleVersion,
       bearer,
       sourceKey,
+      ...(opts.signal ? [{ signal: opts.signal }] : []),
     );
     const extracted = await extractBundle(
       zipPath,
-      sourceKey ? { sourceKey, contentRoot: source.baseUrl } : undefined,
+      sourceKey ? { sourceKey, contentRoot: source.baseUrl } : { contentRoot: source.baseUrl },
     );
     const bundleVersion = extracted.manifest.version;
     if (extracted.isNew && !sourceKey) await setCurrentBundle(bundleVersion);
@@ -618,7 +685,7 @@ function selectSkills(available: Map<string, SkillInfo>, names?: string[]): Skil
   if (notFound.length > 0) {
     throw new Error(
       `Skill(s) not found: ${notFound.join(', ')}\n` +
-        `  Available: ${[...available.keys()].join(', ')}`,
+      `  Available: ${[...available.keys()].join(', ')}`,
     );
   }
 
@@ -632,7 +699,7 @@ async function resolveRepoRoot(scope: InstallScope, repoRoot?: string): Promise<
   if (!root) {
     throw new Error(
       `Repo scope requires being inside a git repository.\n` +
-        `  Run agentman from inside a git repo, or choose the local scope.`,
+      `  Run Agent Manager from inside a git repo, or choose the local scope.`,
     );
   }
   return root;

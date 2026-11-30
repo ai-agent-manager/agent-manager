@@ -1,5 +1,5 @@
 import React from "react";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render } from "ink-testing-library";
 import { Text } from "ink";
 
@@ -12,6 +12,17 @@ const startupNoticeState = vi.hoisted(() => ({
 
 const mainMenuState = vi.hoisted(() => ({
     props: null as null | { onSelect: (action: string) => void },
+}));
+const catalogueState = vi.hoisted(() => ({ entries: [] as Array<{ skillId: string }> }));
+const sourceManagerState = vi.hoisted(() => ({ onBack: undefined as (() => void) | undefined }));
+vi.mock("../../src/components/SkillInstallFlow.js", () => ({
+    SkillInstallFlow: ({ entries }: { entries: Array<{ skillId: string }> }) => {
+        catalogueState.entries = entries;
+        return <Text>Catalogue: {entries.map((entry) => entry.skillId).join(",")}</Text>;
+    },
+}));
+vi.mock("../../src/api/index.js", async (original) => ({
+    ...await original<typeof import("../../src/api/index.js")>(), listProjects: vi.fn(),
 }));
 
 const maintenanceMenuState = vi.hoisted(() => ({
@@ -128,7 +139,8 @@ vi.mock("../../src/components/RovoMenu.js", () => ({
 }));
 
 vi.mock("../../src/components/SourceManager.js", () => ({
-    SourceManager: function MockSourceManager() {
+    SourceManager: function MockSourceManager({ onBack }: { onBack: () => void }) {
+        sourceManagerState.onBack = onBack;
         return <Text>Source Manager Screen</Text>;
     },
 }));
@@ -218,12 +230,18 @@ vi.mock("../../src/discovery/index.js", async () => {
     };
 });
 
-vi.mock("../../src/telemetry.js", () => ({
-    getBundleSourceTelemetryProperties: vi.fn(() => ({ source: "url" })),
-    setTelemetryDisabledByConfig: vi.fn(),
-    trackTelemetryError: vi.fn(),
-    trackTelemetryEvent: vi.fn(),
-}));
+// Keep the real resolveTelemetryMode so the SettingsScreen label is exercised;
+// mock only the functions that send or mutate the process-wide client.
+vi.mock("../../src/telemetry.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../src/telemetry.js")>();
+    return {
+        ...actual,
+        getBundleSourceTelemetryProperties: vi.fn(() => ({ source: "url" })),
+        setTelemetryDisabledByConfig: vi.fn(),
+        trackTelemetryError: vi.fn(),
+        trackTelemetryEvent: vi.fn(),
+    };
+});
 
 import { App } from "../../src/app.js";
 import { getCurrentBundleVersion, readConfig, setCurrentBundle, writeConfig, updateConfig } from "../../src/bundle/cache.js";
@@ -231,12 +249,28 @@ import { downloadBundle } from "../../src/bundle/downloader.js";
 import { extractBundle } from "../../src/bundle/extractor.js";
 import { scanBundle } from "../../src/bundle/scanner.js";
 import { checkForStartupUpdates } from "../../src/lib/startup-update-checks.js";
-import { authenticate } from "../../src/auth/index.js";
+import { authenticate, openInBrowser } from "../../src/auth/index.js";
+import { press } from "../helpers/ink-input.js";
 import { resolveDiscoverySkills } from "../../src/discovery/index.js";
+import { listProjects, ApiError } from "../../src/api/index.js";
+import { loadSession } from "../../src/operations/session.js";
+import { buildSessionCatalogue } from "../../src/operations/catalogue.js";
+import type { BundleSource } from "../../src/bundle/source.js";
+import { trackTelemetryEvent } from "../../src/telemetry.js";
+
+const restrictedSource: Extract<BundleSource, { type: "discovery" }> = {
+    type: "discovery", baseUrl: "https://skills.example.com", discovery: {
+        version: "1", sources: [], api: { baseUrl: "https://api.example.com" },
+        auth: { required: true, clientId: "example-client", oidcDiscoveryUrl: "https://auth.example.com/discovery" },
+        projects: { enabled: true, exclusiveSource: true },
+    },
+};
 
 describe("App", () => {
     beforeEach(() => {
-        vi.clearAllMocks();
+        vi.resetAllMocks();
+        catalogueState.entries = [];
+        sourceManagerState.onBack = undefined;
         startupNoticeState.props = null;
         mainMenuState.props = null;
         maintenanceMenuState.props = null;
@@ -292,6 +326,7 @@ describe("App", () => {
             rovoAgents: [],
             errors: [],
         });
+        vi.mocked(listProjects).mockResolvedValue([]);
     });
 
     it("switches to the latest cached bundle when the startup B action is used", async () => {
@@ -480,5 +515,172 @@ describe("App", () => {
 
         expect(downloadBundle).not.toHaveBeenCalled();
         expect(scanBundle).not.toHaveBeenCalled();
+    });
+
+    it("keeps the menu responsive and the catalogue fail-closed until shared membership loading finishes", async () => {
+        let finish!: (value: Awaited<ReturnType<typeof listProjects>>) => void;
+        vi.mocked(listProjects).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        vi.mocked(resolveDiscoverySkills).mockResolvedValue({ skills: ["allowed", "excluded"].map((dirName) => ({
+            dirName, dirPath: `/example/${dirName}`, skillMdPath: `/example/${dirName}/SKILL.md`, sourceName: "official", sourceType: "http",
+        })), rovoAgents: [], errors: [] });
+        const view = render(<App source={restrictedSource} forceUpdate={false} />);
+        await vi.waitFor(() => expect(mainMenuState.props).not.toBeNull());
+        await vi.waitFor(() => expect(listProjects).toHaveBeenCalledOnce());
+        mainMenuState.props!.onSelect("search-install");
+        await vi.waitFor(() => expect(view.lastFrame()).toContain("Catalogue:"));
+        expect(catalogueState.entries).toEqual([]);
+        const memberships = [{ id: "project", name: "Example", teamId: "team", toolIds: [], createdAt: "2026-01-01", updatedAt: "2026-01-01", restrictSkills: true, allowedSkillIds: ["allowed"] }];
+        finish(memberships);
+        await vi.waitFor(() => expect(catalogueState.entries.map((entry) => entry.skillId)).toEqual(["allowed"]));
+        expect(view.lastFrame()).toContain("Catalogue: allowed"); // Does not jump back to the main menu.
+        vi.mocked(listProjects).mockResolvedValue(memberships);
+        const session = await loadSession({ source: restrictedSource }, { onAuthPrompt: vi.fn() });
+        expect(catalogueState.entries).toEqual(buildSessionCatalogue(session));
+        expect(checkForStartupUpdates).not.toHaveBeenCalled(); // Existing discovery startup policy.
+        view.unmount();
+    });
+
+    it.each([[401, "Authentication failed"], [503, "Temporarily unable"], [400, "Could not load"]])(
+        "retains classified membership warnings and an empty catalogue for HTTP %s", async (status, message) => {
+            vi.mocked(resolveDiscoverySkills).mockResolvedValue({ skills: [{ dirName: 'private', dirPath: '/example/private', skillMdPath: '/example/private/SKILL.md', sourceName: 'official', sourceType: 'http' }], rovoAgents: [], errors: [] });
+            vi.mocked(listProjects).mockRejectedValue(new ApiError("Membership unavailable", status as number));
+            const view = render(<App source={restrictedSource} forceUpdate={false} />);
+            await vi.waitFor(() => expect(view.lastFrame()).toContain(message));
+            mainMenuState.props!.onSelect("search-install");
+            await vi.waitFor(() => expect(view.lastFrame()).toContain("Catalogue:"));
+            expect(catalogueState.entries).toEqual([]);
+            view.unmount();
+        },
+    );
+
+    it("shows the menu before startup notices finish and keeps the user's later screen", async () => {
+        let finish!: (value: Awaited<ReturnType<typeof checkForStartupUpdates>>) => void;
+        vi.mocked(checkForStartupUpdates).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        const view = render(<App source={{ type: 'url', baseUrl: 'https://skills.example.com' }} forceUpdate={false} />);
+        await vi.waitFor(() => expect(mainMenuState.props).not.toBeNull());
+        await vi.waitFor(() => expect(checkForStartupUpdates).toHaveBeenCalledOnce());
+        mainMenuState.props!.onSelect('source-management');
+        await vi.waitFor(() => expect(view.lastFrame()).toContain('Source Manager Screen'));
+        finish({ notices: [{ kind: 'bundle', message: 'New bundle', shortcutKey: 'b', actionLabel: 'Update' }], errors: [] });
+        await vi.waitFor(() => expect(trackTelemetryEvent).toHaveBeenCalledWith(expect.objectContaining({ action: 'startup_update_check_completed' })));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(view.lastFrame()).toContain('Source Manager Screen');
+        sourceManagerState.onBack!();
+        await vi.waitFor(() => expect(startupNoticeState.props?.notices).toHaveLength(1));
+        view.unmount();
+    });
+
+    it("keeps the authorization prompt, with its URL and retry, when the browser cannot be launched", async () => {
+        let completeSignIn!: () => void;
+        vi.mocked(authenticate).mockImplementationOnce(async (_url, _auth, prompt) => {
+            prompt("https://auth.example.com/authorize?state=example");
+            await new Promise<void>((resolve) => { completeSignIn = resolve; });
+            return { accessToken: "token", expiresAt: Date.now() + 60_000 } as never;
+        });
+        vi.mocked(openInBrowser).mockRejectedValueOnce(new Error("spawn xdg-open ENOENT"));
+        const view = render(<App source={restrictedSource} forceUpdate={false} />);
+        await vi.waitFor(() => expect(view.lastFrame()).toContain("Authentication required"));
+        await press(view.stdin, "\r");
+        await vi.waitFor(() => expect(view.lastFrame()).toContain("Could not open the browser"));
+        expect(view.lastFrame()).toContain("https://auth.example.com/authorize?state=example");
+        expect(view.lastFrame()).not.toContain("spawn xdg-open");
+        vi.mocked(openInBrowser).mockResolvedValueOnce(undefined);
+        await press(view.stdin, "\r");
+        await vi.waitFor(() => expect(view.lastFrame()).toContain("waiting for authorisation"));
+        expect(vi.mocked(openInBrowser)).toHaveBeenCalledTimes(2);
+        completeSignIn();
+        view.unmount();
+    });
+
+    it("aborts startup authentication on unmount and never resolves content afterwards", async () => {
+        let signal: AbortSignal | undefined;
+        let aborted = false;
+        vi.mocked(authenticate).mockImplementationOnce(async (_url, _auth, prompt, options) => {
+            signal = options?.signal;
+            prompt("https://auth.example.com/authorize?state=example");
+            return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => {
+                aborted = true; reject(new Error("cancelled callback"));
+            }, { once: true }));
+        });
+        const view = render(<App source={restrictedSource} forceUpdate={false} />);
+        await vi.waitFor(() => expect(view.lastFrame()).toContain("Authentication required"));
+        view.unmount();
+        await vi.waitFor(() => expect(aborted).toBe(true));
+        expect(signal!.aborted).toBe(true);
+        expect(resolveDiscoverySkills).not.toHaveBeenCalled();
+    });
+
+    describe("telemetry mode in settings (issue #95)", () => {
+        // Env vars that would change the resolved telemetry mode; stubbed so the
+        // label is deterministic (in particular under CI, where CI is set).
+        const TELEMETRY_ENV_VARS = [
+            "CI",
+            "GITHUB_ACTIONS",
+            "BUILD_BUILDID",
+            "TF_BUILD",
+            "JENKINS_URL",
+            "TEAMCITY_VERSION",
+            "DISABLE_TELEMETRY",
+            "DO_NOT_TRACK",
+            "AGENTMAN_TELEMETRY_DISABLED",
+            "AGENTMAN_TELEMETRY_URL",
+            "AGENTMAN_TELEMETRY_ENDPOINT",
+            "AGENTMAN_TELEMETRY_SITE_ID",
+        ];
+        const originalStdinTTY = process.stdin.isTTY;
+        const originalStdoutTTY = process.stdout.isTTY;
+
+        beforeEach(() => {
+            for (const key of TELEMETRY_ENV_VARS) {
+                vi.stubEnv(key, undefined);
+            }
+            Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+            Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+        });
+
+        afterEach(() => {
+            Object.defineProperty(process.stdin, "isTTY", { value: originalStdinTTY, configurable: true });
+            Object.defineProperty(process.stdout, "isTTY", { value: originalStdoutTTY, configurable: true });
+            vi.unstubAllEnvs();
+        });
+
+        async function openSettings(source: Parameters<typeof App>[0]["source"]): Promise<() => string | undefined> {
+            const { lastFrame } = render(<App source={source} forceUpdate={false} />);
+            await vi.waitFor(() => {
+                expect(mainMenuState.props).not.toBeNull();
+            });
+            mainMenuState.props?.onSelect("settings");
+            return lastFrame;
+        }
+
+        it("reports telemetry enabled when the active source's discovery file enables it", async () => {
+            const lastFrame = await openSettings({
+                type: "discovery",
+                baseUrl: "https://cdn.example.com",
+                discovery: {
+                    version: "1",
+                    telemetry: { url: "https://telemetry.example.com", siteId: "13" },
+                    sources: [],
+                },
+            });
+
+            await vi.waitFor(() => {
+                expect(lastFrame()).toContain("Telemetry               enabled");
+            });
+        });
+
+        it("reports telemetry not configured when the active source's discovery file does not enable it", async () => {
+            // Issue #95: the old UI hard-coded "enabled" regardless of the
+            // active source; the reported mode must follow the discovery file.
+            const lastFrame = await openSettings({
+                type: "discovery",
+                baseUrl: "https://cdn.example.com",
+                discovery: { version: "1", sources: [] },
+            });
+
+            await vi.waitFor(() => {
+                expect(lastFrame()).toContain("Telemetry               not configured");
+            });
+        });
     });
 });
