@@ -33,6 +33,8 @@ export interface RepoInstallRecord {
     linkName?: string;
     /** For agents: skills they depend on */
     dependencies?: string[];
+    /** For agents: native basenames this install owns under the agents dir (profile file plus any copied siblings). */
+    installedFiles?: string[];
 }
 
 export interface RepoAgentmanConfig {

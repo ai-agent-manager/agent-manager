@@ -253,7 +253,7 @@ dependencies:
       expect(result.errors[0].error).toContain('not found');
       expect(result.errors[0].error).toContain('skil-c (did you mean "skill-c"?)');
       expect(await readdir(skillsDir)).toEqual([]);
-      expect(await pathExists(join(agentsInstallDir(), 'orch'))).toBe(false);
+      expect(await pathExists(join(agentsInstallDir(), 'orch.md'))).toBe(false);
     });
 
     it('suggests the correctly-cased name for a case mismatch', async () => {

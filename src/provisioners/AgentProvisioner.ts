@@ -31,7 +31,31 @@ type AgentInstallRecord = {
   method: 'symlink' | 'copy'; // Match the stored record type
   sourcePin?: SkillSourcePin;
   dependencies?: string[];
+  /** Native basename this record was installed as (e.g. "name.md", "name.agent.md"). */
+  linkName?: string;
+  /** Native basenames this install owns under the agents dir (profile file plus any copied siblings). */
+  installedFiles?: string[];
 };
+
+/**
+ * Native on-disk filename suffix each harness expects directly under its
+ * agents directory. Closed map: every tool ID this provisioner hierarchy
+ * supports must have an entry here, and install/discovery/uninstall all
+ * derive their filename handling from it so they cannot drift apart.
+ */
+const NATIVE_AGENT_FILE_SUFFIXES: Record<string, string> = {
+  'claude-code': '.md',
+  cursor: '.md',
+  'github-copilot': '.agent.md',
+};
+
+function getNativeAgentFileSuffix(toolId: string): string {
+  const suffix = NATIVE_AGENT_FILE_SUFFIXES[toolId];
+  if (!suffix) {
+    throw new Error(`No native agent file suffix configured for provisioner "${toolId}"`);
+  }
+  return suffix;
+}
 
 /**
  * Abstract base class for harness agent provisioners.
@@ -73,6 +97,18 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
     return this.getAgentsDir();
   }
 
+  /** The native on-disk filename for a logical agent name, per this provisioner's harness convention. */
+  protected getNativeFileName(logicalName: string): string {
+    return `${logicalName}${getNativeAgentFileSuffix(this.id)}`;
+  }
+
+  /** The logical agent name for a native on-disk filename, or null if it doesn't match this harness's suffix. */
+  protected getLogicalNameFromNativeFileName(fileName: string): string | null {
+    const suffix = getNativeAgentFileSuffix(this.id);
+    if (!fileName.endsWith(suffix)) return null;
+    return fileName.slice(0, -suffix.length);
+  }
+
   async detect(): Promise<{ available: boolean; reason?: string }> {
     return { available: true };
   }
@@ -94,14 +130,18 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
     }
 
     const installed: InstalledAgent[] = [];
-    const coveredAgents = new Set<string>();
+    const coveredFiles = new Set<string>();
 
-    // Check tracked installs
+    // Check tracked installs, resolving each to its recorded native file
+    // (falling back to the provisioner's naming convention for older/test records).
     for (const [agentName, record] of Object.entries(installRecords)) {
-      const agentPath = path.join(agentsDir, agentName);
+      const nativeFileName = record.linkName ?? this.getNativeFileName(agentName);
+      const agentPath = path.join(agentsDir, nativeFileName);
       if (!(await pathExists(agentPath))) continue;
 
-      coveredAgents.add(agentName);
+      coveredFiles.add(nativeFileName);
+      for (const fileName of record.installedFiles ?? []) coveredFiles.add(fileName);
+
       installed.push({
         kind: 'agent',
         name: agentName,
@@ -113,20 +153,24 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
       });
     }
 
-    // Check for orphaned installs (files not tracked in state)
+    // Check for orphaned installs: native-suffix files not tracked in state.
+    // Non-matching files, sibling files owned by a tracked record, and
+    // directories (including the obsolete <name>/AGENT.md layout) are ignored.
     const entries = await readdir(agentsDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (coveredAgents.has(entry.name)) continue;
+      if (!entry.isFile()) continue;
+      if (coveredFiles.has(entry.name)) continue;
 
-      const agentPath = path.join(agentsDir, entry.name);
+      const logicalName = this.getLogicalNameFromNativeFileName(entry.name);
+      if (logicalName === null) continue;
+
       installed.push({
         kind: 'agent',
-        name: entry.name,
+        name: logicalName,
         bundleVersion: 'unknown',
         installedAt: 'unknown',
         method: 'copy',
-        path: agentPath,
+        path: path.join(agentsDir, entry.name),
         tools: [this.id],
       });
     }
@@ -149,19 +193,18 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
         // Compose the agent for this tool
         const composed = await composeAgent(agent.dirPath, this.id);
 
-        // Create the agent directory
-        const targetDir = path.join(agentsDir, agent.dirName);
-        await ensureDir(targetDir);
+        // Write the composed profile directly as the harness's native flat file
+        const nativeFileName = this.getNativeFileName(agent.dirName);
+        const targetPath = path.join(agentsDir, nativeFileName);
+        await writeFileAtomic(targetPath, composed.content);
 
-        // Write the composed AGENT.md
-        const targetAgentMd = path.join(targetDir, 'AGENT.md');
-        await writeFileAtomic(targetAgentMd, composed.content);
-
-        // Copy sibling files from tool adapter directory
+        // Copy sibling files from the tool adapter directory alongside it,
+        // tracking every basename this install owns for clean uninstall.
+        const installedFiles = [nativeFileName];
         for (const siblingFile of composed.siblingFiles) {
           const fileName = path.basename(siblingFile);
-          const targetPath = path.join(targetDir, fileName);
-          await copyFile(siblingFile, targetPath);
+          await copyFile(siblingFile, path.join(agentsDir, fileName));
+          installedFiles.push(fileName);
         }
 
         // Record the installation
@@ -170,6 +213,8 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
           installedAt: new Date().toISOString(),
           method: 'copy',
           sourcePin,
+          linkName: nativeFileName,
+          installedFiles,
           dependencies: agent.dependencies?.skills,
         };
 
@@ -183,7 +228,7 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
         result.installed.push({
           name: agent.dirName,
           method: 'copy',
-          path: targetDir,
+          path: targetPath,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -223,14 +268,28 @@ export abstract class AgentProvisioner implements AgentProvisionerInterface {
     const result: UninstallResult = { removed: [], errors: [] };
 
     const stateKey = `${this.id}-agents`;
+    let installRecords: Record<string, AgentInstallRecord> = {};
+    if (this.scope === 'repo' && this.repoRoot) {
+      const repoConfig = await readRepoConfig(this.repoRoot);
+      installRecords = repoConfig?.installations[stateKey] ?? {};
+    } else {
+      const config = await readConfig();
+      installRecords = config.installations[stateKey] ?? {};
+    }
 
     for (const name of names) {
-      const agentPath = path.join(agentsDir, name);
-
       try {
-        // Remove the agent directory
-        if (await pathExists(agentPath)) {
-          await rm(agentPath, { recursive: true, force: true });
+        // Remove exactly the files this install owns: the recorded native
+        // profile plus any recorded siblings, or the convention-derived
+        // native file when no record exists (e.g. an orphaned install).
+        const record = installRecords[name];
+        const filesToRemove = record?.installedFiles ?? [record?.linkName ?? this.getNativeFileName(name)];
+
+        for (const fileName of filesToRemove) {
+          const filePath = path.join(agentsDir, fileName);
+          if (await pathExists(filePath)) {
+            await rm(filePath, { force: true });
+          }
         }
 
         // Remove from state
