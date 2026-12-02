@@ -463,7 +463,7 @@ describe('installResolvedSkills', () => {
       bundleVersion: '3.0.0',
     });
 
-    expect(mockProvisioner.install).toHaveBeenCalledWith(skills, '3.0.0');
+    expect(mockProvisioner.install).toHaveBeenCalledWith(skills, '3.0.0', undefined, { existing: undefined });
     expect(createSkillProvisioner).toHaveBeenCalledWith('windsurf', 'system', undefined);
   });
 
@@ -474,7 +474,7 @@ describe('installResolvedSkills', () => {
       scope: 'system',
     });
 
-    expect(mockProvisioner.install).toHaveBeenCalledWith(repoSkills, '');
+    expect(mockProvisioner.install).toHaveBeenCalledWith(repoSkills, '', undefined, { existing: undefined });
   });
 });
 

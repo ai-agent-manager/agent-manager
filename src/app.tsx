@@ -341,18 +341,20 @@ export function App({ source, directInstallSource, forceUpdate, sourceError }: A
     }, { scope: installScope, repoBundle: repoBundleContents && repoBundleVersion
         ? { contents: repoBundleContents, version: repoBundleVersion } : undefined });
     const allRovoAgents = bundleContents?.rovoAgents ?? [];
+    const allHarnessAgents = bundleContents?.agents ?? [];
 
     const catalogueScope = resolveCatalogueScope({
         projectContext,
         exclusiveSource,
         membershipProjects,
     });
-    const { skills: scopedSkills, agents: scopedAgents } = scopeCatalogueAssets(
+    const { skills: scopedSkills, agents: scopedAgents, harnessAgents: scopedHarnessAgents } = scopeCatalogueAssets(
         catalogueSkills,
         allRovoAgents,
         catalogueScope,
+        allHarnessAgents,
     );
-    const catalogueEntries = buildScopedCatalogue(catalogueSkills, allRovoAgents, catalogueScope);
+    const catalogueEntries = buildScopedCatalogue(catalogueSkills, allRovoAgents, catalogueScope, allHarnessAgents);
     const bulkSyncSkills = scopeSkills(catalogueSkills, catalogueScope);
 
     const hasProjectsAccess =
@@ -498,6 +500,7 @@ export function App({ source, directInstallSource, forceUpdate, sourceError }: A
                 <SkillInstallFlow
                     entries={catalogueEntries}
                     bundleVersion={effectiveVersion}
+                    authSession={authSession ?? undefined}
                     onSelectRovoAgent={(agent) => {
                         setSelectedRovoAgent(agent);
                         setScreen(featureFlags.chromeExtension ? "rovo-method" : "rovo-menu");
@@ -648,6 +651,7 @@ export function App({ source, directInstallSource, forceUpdate, sourceError }: A
                     bundleContents={{
                         skills: scopedSkills,
                         rovoAgents: scopedAgents,
+                        agents: scopedHarnessAgents,
                     }}
                     manifest={manifest}
                     bundleDir={bundleDir}

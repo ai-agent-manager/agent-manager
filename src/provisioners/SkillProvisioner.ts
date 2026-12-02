@@ -1,23 +1,58 @@
 import { installLinkTransaction } from '../lib/install-transaction.js';
 import { assertSafeCacheSegment } from '../lib/path-segment.js';
 import { withMutation } from '../lib/mutation.js';
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import type { Provisioner, InstalledSkill, InstallResult, ProvisionerScope, UninstallResult } from './types.js';
+import type {
+  Provisioner,
+  InstalledSkill,
+  InstallResult,
+  ProvisionerScope,
+  SkillInstallOptions,
+  UninstallResult,
+} from './types.js';
 import type { SkillInfo } from '../bundle/scanner.js';
 import type { InstallScope } from '../config/scopes.js';
 import { removeLink, resolveSkillVersion } from '../lib/symlink.js';
 import { ensureDir, pathExists } from '../lib/fs.js';
+import { backupPath } from '../lib/backup.js';
+import { readDeclaredSkillName } from '../lib/frontmatter.js';
 import { recordInstall, removeInstallRecord, readConfig, getRecordVersion } from '../bundle/cache.js';
 import { recordRepoInstall, removeRepoInstallRecord, readRepoConfig } from '../bundle/repo-config.js';
 import { deriveInstallNamespace, buildInstallKey, buildLinkName } from '../bundle/skill-source.js';
 import type { SkillSourcePin } from '../bundle/skill-source.js';
 import { canonicaliseContentRoot } from '../bundle/downloader.js';
+import { getAgentmanDir } from '../config/paths.js';
 
 type InstallRecordMap = Record<
   string,
   { bundleVersion?: string; installedAt?: string; method?: string; sourcePin?: SkillSourcePin; linkName?: string }
 >;
+
+/** Unmanaged skills-dir entry name → skill name declared in its SKILL.md. */
+type UnmanagedEntries = Map<string, string | undefined>;
+
+/** Where a skill would be installed, and the skill name it declares. */
+export interface SkillTarget {
+  linkName: string;
+  name: string;
+}
+
+// Exact match, like dependency names: a mis-cased dependency must stay
+// unresolved rather than be satisfied by a user's similarly named skill.
+function clashesFor(target: SkillTarget, unmanaged: UnmanagedEntries): string[] {
+  return [...unmanaged]
+    .filter(([entry, declared]) => entry === target.linkName || declared === target.name)
+    .map(([entry]) => entry);
+}
+
+function isWithin(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/** Staging and rollback siblings left by an interrupted installLinkTransaction. */
+const TRANSACTION_LEFTOVER = /\.(stage|backup)-[0-9a-f-]{36}$/;
 
 type ResolveResult =
   | { type: 'found'; key: string }
@@ -146,6 +181,7 @@ export abstract class SkillProvisioner implements Provisioner {
       const recordVer = record ? getRecordVersion(record) : undefined;
 
       installed.push({
+        kind: 'skill',
         name: key,
         bundleVersion: ((recordVer || undefined) ?? pinnedVersion ?? version) || 'unknown',
         installedAt: record?.installedAt ?? 'unknown',
@@ -164,6 +200,7 @@ export abstract class SkillProvisioner implements Provisioner {
       const version = await resolveSkillVersion(skillPath);
 
       installed.push({
+        kind: 'skill',
         name: entry.name,
         bundleVersion: version ?? 'unknown',
         installedAt: 'unknown',
@@ -175,21 +212,95 @@ export abstract class SkillProvisioner implements Provisioner {
     return installed;
   }
 
-  async install(items: SkillInfo[], bundleVersion: string, sourcePin?: SkillSourcePin): Promise<InstallResult> {
+  private async readInstallRecords(): Promise<InstallRecordMap> {
+    if (this.scope === 'repo' && this.repoRoot) {
+      const repoConfig = await readRepoConfig(this.repoRoot);
+      return repoConfig?.installations[this.id] ?? {};
+    }
+    const config = await readConfig();
+    return config.installations[this.id] ?? {};
+  }
+
+  /**
+   * Skill ids that agentman has installed for this tool under any layout
+   * (bare or namespaced link name) and that are still present on disk.
+   */
+  async findManagedSkillIds(skillIds: string[]): Promise<Set<string>> {
+    const skillsDir = this.getEffectiveSkillsDir();
+    const wanted = new Set(skillIds);
+    const managed = new Set<string>();
+
+    for (const [key, record] of Object.entries(await this.readInstallRecords())) {
+      const segments = key.split('/');
+      const bareId = segments[segments.length - 1];
+      if (!wanted.has(bareId) || managed.has(bareId)) continue;
+      if (await pathExists(path.join(skillsDir, record.linkName ?? bareId))) managed.add(bareId);
+    }
+
+    return managed;
+  }
+
+  /**
+   * Skills-dir entries with no agentman install record (personal or third-party
+   * skills), mapped to the skill name each declares in its SKILL.md.
+   */
+  private async scanUnmanaged(): Promise<UnmanagedEntries> {
+    const skillsDir = this.getEffectiveSkillsDir();
+    const unmanaged: UnmanagedEntries = new Map();
+    if (!(await pathExists(skillsDir))) return unmanaged;
+
+    const recorded = new Set<string>();
+    for (const [key, record] of Object.entries(await this.readInstallRecords())) {
+      const segments = key.split('/');
+      recorded.add(record.linkName ?? segments[segments.length - 1]);
+    }
+
+    const cacheRoot = await realpath(getAgentmanDir()).catch(() => getAgentmanDir());
+    for (const entry of await readdir(skillsDir, { withFileTypes: true })) {
+      if (recorded.has(entry.name) || entry.name.startsWith('.')) continue;
+      if (TRANSACTION_LEFTOVER.test(entry.name)) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const entryPath = path.join(skillsDir, entry.name);
+      if (!(await pathExists(entryPath))) continue; // dangling symlink: nothing to lose
+      // A link into agentman's own cache is an install whose record was lost
+      // (e.g. ~/.agentman was reset); replacing it removes only the link.
+      if (entry.isSymbolicLink() && isWithin(await realpath(entryPath), cacheRoot)) continue;
+      unmanaged.set(entry.name, await readDeclaredSkillName(path.join(entryPath, 'SKILL.md')));
+    }
+    return unmanaged;
+  }
+
+  /**
+   * For each target, the unmanaged entries it would clash with: one occupying
+   * its folder, or one declaring the same skill name (the tool would then load
+   * two skills by that name). Only targets with clashes appear in the result.
+   */
+  async findUnmanagedClashes(targets: SkillTarget[]): Promise<Map<string, string[]>> {
+    const unmanaged = await this.scanUnmanaged();
+    const clashes = new Map<string, string[]>();
+    for (const target of targets) {
+      const hits = clashesFor(target, unmanaged);
+      if (hits.length > 0) clashes.set(target.linkName, hits);
+    }
+    return clashes;
+  }
+
+  async install(
+    items: SkillInfo[],
+    bundleVersion: string,
+    sourcePin?: SkillSourcePin,
+    options: SkillInstallOptions = {},
+  ): Promise<InstallResult> {
     return withMutation(async () => {
+      const existingPolicy = options.existing ?? 'abort';
       const skillsDir = this.getEffectiveSkillsDir();
       await ensureDir(skillsDir);
 
       const result: InstallResult = { installed: [], errors: [] };
+      const warnings: string[] = [];
 
-      let toolInstalls: InstallRecordMap = {};
-      if (this.scope === 'repo' && this.repoRoot) {
-        const repoConfig = await readRepoConfig(this.repoRoot);
-        toolInstalls = repoConfig?.installations[this.id] ?? {};
-      } else {
-        const config = await readConfig();
-        toolInstalls = config.installations[this.id] ?? {};
-      }
+      const toolInstalls = await this.readInstallRecords();
+      const unmanaged = await this.scanUnmanaged();
 
       // Reverse index for the Fix-1 collision guard below: every linkName currently
       // on record, mapped back to the install key that owns it.
@@ -266,6 +377,38 @@ export abstract class SkillProvisioner implements Provisioner {
           assertSafeCacheSegment(linkName, 'Installed link name');
           if (!(await pathExists(item.dirPath))) throw new Error('Selected skill content is no longer available. Reload the source.');
           const linkPath = path.join(skillsDir, linkName);
+
+          // installLinkTransaction deletes whatever sat at linkPath once it commits,
+          // and a second skill with the same declared name leaves the tool with a
+          // duplicate. Only proceed over installs agentman owns; anything else may
+          // be a user's own skill.
+          const name = (await readDeclaredSkillName(item.skillMdPath)) ?? item.dirName;
+          const hits = clashesFor({ linkName, name }, unmanaged);
+          if (hits.length > 0) {
+            const described = hits
+              .map((hit) =>
+                hit === linkName
+                  ? `${path.join(skillsDir, hit)} already exists`
+                  : `${path.join(skillsDir, hit)} already declares the skill name "${name}"`,
+              )
+              .join('; ');
+            if (existingPolicy === 'keep') {
+              warnings.push(`Kept existing skill: ${described} (not installed by agentman); skipped "${linkName}".`);
+              continue;
+            }
+            if (existingPolicy === 'abort') {
+              throw new Error(
+                `Refusing to install "${linkName}": ${described} (not installed by agentman). ` +
+                `Move it aside, or choose to back it up and replace it.`,
+              );
+            }
+            for (const hit of hits) {
+              const backup = await backupPath(path.join(skillsDir, hit), this.id);
+              unmanaged.delete(hit);
+              warnings.push(`Backed up existing "${hit}" to ${backup} before replacing it.`);
+            }
+          }
+
           const linkResult = await installLinkTransaction(item.dirPath, linkPath, async (linkResult) => {
             if (this.scope === 'repo' && this.repoRoot) {
               await recordRepoInstall(this.repoRoot, this.id, installKey, {
@@ -328,6 +471,7 @@ export abstract class SkillProvisioner implements Provisioner {
         }
       }
 
+      if (warnings.length > 0) result.warnings = warnings;
       return result;
     });
   }
