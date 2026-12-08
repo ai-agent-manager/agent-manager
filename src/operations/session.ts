@@ -6,7 +6,7 @@ import { downloadBundle } from '../bundle/downloader.js';
 import { extractBundle } from '../bundle/extractor.js';
 import { importLocalBundle } from '../bundle/importer.js';
 import { parseManifest, type BundleManifest } from '../bundle/manifest.js';
-import { scanBundle, type BundleContents, type RovoAgentInfo } from '../bundle/scanner.js';
+import { scanBundle, type AgentInfo, type BundleContents, type RovoAgentInfo } from '../bundle/scanner.js';
 import { resolveSource, resolvePersistedSource, type BundleSource, type StartupSource } from '../bundle/source.js';
 import type { RepoSkillSource } from '../bundle/skill-source.js';
 import { getBundleVersionDir } from '../config/paths.js';
@@ -118,6 +118,7 @@ export async function acquireDiscoverySkills(
 ): Promise<{
     skills: ResolvedSkill[];
     rovoAgents: RovoAgentInfo[];
+    agents: AgentInfo[];
     warnings: string[];
     bundleVersion?: string;
     manifest?: BundleManifest;
@@ -171,6 +172,7 @@ export async function acquireDiscoverySkills(
     return {
         skills: result.skills,
         rovoAgents: result.rovoAgents,
+        agents: result.agents,
         warnings,
         bundleVersion: result.bundleVersion,
         manifest: result.manifest,
@@ -294,7 +296,7 @@ async function loadSessionState(
     session.discoveryBundleVersion = acquired.bundleVersion;
     session.manifest = acquired.manifest;
     session.bundleDir = acquired.bundleDir;
-    session.bundleContents = { skills: acquired.skills, rovoAgents: acquired.rovoAgents };
+    session.bundleContents = { skills: acquired.skills, rovoAgents: acquired.rovoAgents, agents: acquired.agents };
     session.authSession = acquired.authSession;
     session.auth = { required, authenticated: !!acquired.authSession, backend: acquired.authBackend };
     acquired.warnings.forEach(warn);

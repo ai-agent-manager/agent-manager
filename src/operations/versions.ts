@@ -146,7 +146,8 @@ export async function selectBundle(bundleId: string, options: { syncInstalled: b
 }
 
 export async function listSkillVersionInstances(repoRoot?: string, scope: 'all' | 'system' = 'all') {
-  const records = await listInstalled(scope, { repoRoot });
+  // Agents are installed as composed copies, not bundle links, so they have no skill version to switch.
+  const records = (await listInstalled(scope, { repoRoot })).filter((record) => record.kind !== 'agent');
   return records.map((record) => ({
     ...record,
     skillName: record.installKey,
@@ -189,6 +190,7 @@ export async function switchBundleVersion(options: {
     const failures: string[] = [];
     if (options.syncInstalled) {
       for (const record of await listInstalled(options.scope ?? 'all', { repoRoot: options.repoRoot })) {
+        if (record.kind === 'agent') continue;
         // A global flat-bundle choice does not select versions for other sources.
         if (record.sourcePin?.sourceType !== 'bundle' || record.sourcePin.bundleSourceName) continue;
         const compatible = await resolvePinnedBundle(record.sourcePin, options.version).catch(() => undefined);
@@ -240,7 +242,7 @@ export async function alignInstalledSkillVersions(
 async function readInstance(instance: InstalledInstance) {
   if (instance.scope === 'repo' && !instance.repoRoot) throw new OperationConflictError('repoRoot is required');
   const records = await listInstalled(instance.scope, { repoRoot: instance.repoRoot });
-  const record = records.find((item) => item.installKey === instance.installKey && item.toolId === instance.toolId && item.scope === instance.scope);
+  const record = records.find((item) => item.kind !== 'agent' && item.installKey === instance.installKey && item.toolId === instance.toolId && item.scope === instance.scope);
   if (!record) throw new OperationConflictError('The selected installation no longer exists.');
   return record;
 }

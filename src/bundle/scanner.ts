@@ -6,7 +6,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { ErrorObject } from 'ajv/dist/2020.js';
 import { parseFrontmatter, type AssetConfig } from '../lib/frontmatter.js';
 import { packagePath } from '../lib/package-root.js';
-import type { AgentManifestEntry } from './manifest.js';
+import type { AgentManifestEntry, AgentDependencies } from './manifest.js';
 import type { SkillSourcePin } from './skill-source.js';
 
 // ---------------------------------------------------------------------------
@@ -193,9 +193,30 @@ export interface RovoAgentInfo {
   knowledgeBaseFiles: KnowledgeBaseFile[];
 }
 
+/**
+ * A harness agent discovered in a bundle (AGENT.md at root of asset directory).
+ * Harness agents are local personas for coding tools like Claude Code, Cursor, Copilot.
+ */
+export interface AgentInfo {
+  /** Directory name (e.g., 'code-review-agent') */
+  dirName: string;
+  /** Absolute path to the agent directory */
+  dirPath: string;
+  /** Absolute path to AGENT.md at the root of the agent directory */
+  agentMdPath: string;
+  /** Tool IDs this agent supports, detected from subdirectory presence (e.g., ['claude-code', 'cursor']) */
+  tools: string[];
+  /** Metadata from README.md frontmatter, if available */
+  meta: AssetConfig | null;
+  /** Skill dependencies (for orchestrator agents). */
+  dependencies?: AgentDependencies;
+}
+
 export interface BundleContents {
   skills: SkillInfo[];
   rovoAgents: RovoAgentInfo[];
+  /** Harness agents (AGENT.md-based, installed locally) */
+  agents: AgentInfo[];
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +456,7 @@ export async function scanBundle(
   const onWarning = opts?.onWarning ?? ((warning: string) => process.stderr.write(`[warn] ${warning}\n`));
   const skills: SkillInfo[] = [];
   const rovoAgents: RovoAgentInfo[] = [];
+  const agents: AgentInfo[] = [];
 
   // Build a lookup map from manifest agents for O(1) access by directory name
   const manifestMap = new Map<string, AgentManifestEntry>();
@@ -452,7 +474,11 @@ export async function scanBundle(
 
     const dirPath = path.join(bundleDir, entry.name);
 
-    // Check for SKILL.md (agent skill)
+    // Check for AGENT.md (harness agent) — check first for priority
+    const agentMdPath = path.join(dirPath, 'AGENT.md');
+    const hasAgentMd = await fileExists(agentMdPath);
+
+    // Check for SKILL.md (skill)
     const skillMdPath = path.join(dirPath, 'SKILL.md');
     const hasSkillMd = await fileExists(skillMdPath);
 
@@ -464,6 +490,34 @@ export async function scanBundle(
     const meta = manifestMap.has(entry.name)
       ? manifestEntryToAssetConfig(manifestMap.get(entry.name)!)
       : await readAssetMeta(dirPath);
+
+    // Harness agent (AGENT.md) takes priority
+    if (hasAgentMd) {
+      // Warn if directory also has SKILL.md (ambiguous)
+      if (hasSkillMd) {
+        process.stderr.write(
+          `[warn] ${entry.name}: Both AGENT.md and SKILL.md found. Prioritizing AGENT.md.\n`
+        );
+      }
+
+      // Detect tool subdirectories
+      const tools = await detectAgentTools(dirPath);
+
+      // Get manifest entry for dependencies
+      const manifestEntry = manifestMap.get(entry.name);
+
+      agents.push({
+        dirName: entry.name,
+        dirPath,
+        agentMdPath,
+        tools,
+        meta,
+        dependencies: manifestEntry
+          ? manifestEntry.dependencies
+          : await readAgentDependencies(agentMdPath),
+      });
+      continue;
+    }
 
     if (hasSkillMd) {
       skills.push({
@@ -498,7 +552,7 @@ export async function scanBundle(
     }
   }
 
-  return { skills, rovoAgents };
+  return { skills, rovoAgents, agents };
 }
 
 /** Convert a manifest entry to the scanner's AssetConfig shape. */
@@ -539,10 +593,60 @@ async function readAssetMeta(dirPath: string): Promise<AssetConfig | null> {
   }
 }
 
+/**
+ * Read `dependencies` from AGENT.md frontmatter. Used when there is no
+ * manifest entry (local directories without manifest.json), so orchestrators
+ * still get their dependencies checked instead of installing without them.
+ */
+async function readAgentDependencies(agentMdPath: string): Promise<AgentDependencies | undefined> {
+  try {
+    const content = await readFile(agentMdPath, 'utf-8');
+    const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    const deps = match ? parseYaml(match[1])?.dependencies : undefined;
+    if (!deps || typeof deps.bundle !== 'string' || !Array.isArray(deps.skills)) return undefined;
+    return { bundle: deps.bundle, skills: deps.skills.map(String) };
+  } catch {
+    return undefined;
+  }
+}
+
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await stat(filePath);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Known tool directory names for harness agents.
+ * These correspond to the tool IDs used in the provisioner registry.
+ */
+const KNOWN_TOOL_DIRS = ['claude-code', 'cursor', 'github-copilot', 'copilot'] as const;
+
+/**
+ * Detect which tools an agent supports by scanning for tool-specific subdirectories.
+ * Returns the tool IDs for which a subdirectory exists (e.g., ['claude-code', 'cursor']).
+ */
+async function detectAgentTools(agentDir: string): Promise<string[]> {
+  const detected: string[] = [];
+
+  for (const toolDir of KNOWN_TOOL_DIRS) {
+    const toolPath = path.join(agentDir, toolDir);
+    if (await isDirectory(toolPath)) {
+      // Normalize 'copilot' to 'github-copilot' for consistency with provisioner IDs
+      const toolId = toolDir === 'copilot' ? 'github-copilot' : toolDir;
+      detected.push(toolId);
+    }
+  }
+
+  return detected;
+}
+
+async function isDirectory(p: string): Promise<boolean> {
+  try {
+    return (await stat(p)).isDirectory();
   } catch {
     return false;
   }
