@@ -35,5 +35,10 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
   fi
 done
 
+if [[ ! -f assets/web-ui/index.html ]]; then
+  [[ -d web-ui/node_modules ]] || npm ci --prefix web-ui
+  npm run build:web-ui
+fi
+
 npm run typecheck
 npm test
