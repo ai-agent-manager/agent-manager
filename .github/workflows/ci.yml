@@ -28,6 +28,9 @@ jobs:
                 # catches breakage from new Node releases before users hit it,
                 # as with the extract-zip hang on Node 26.
                 node: ["22", "24", "latest"]
+                include:
+                    - os: macos-latest
+                      node: "22"
 
         steps:
             - name: Checkout code

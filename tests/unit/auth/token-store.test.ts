@@ -42,15 +42,26 @@ const pathIdentity: TokenStoreIdentity = {
   clientId: sampleIdentity.clientId,
 };
 
-// Detect at module load time whether the native keychain addon is present.
+// Detect at module load time whether the OS keychain is actually usable.
 // Tests that require the OS keychain are skipped when it's unavailable (e.g. CI,
-// machines without @napi-rs/keyring installed).
+// machines without @napi-rs/keyring installed, or macOS with an isolated temp HOME
+// that has no default keychain).
 import { createRequire } from 'node:module';
 const _require = createRequire(import.meta.url);
 let keychainAvailable: boolean;
 try {
-  _require('@napi-rs/keyring');
-  keychainAvailable = true;
+  const { Entry } = _require('@napi-rs/keyring') as {
+    Entry: new (service: string, account: string) => {
+      setPassword(password: string): void;
+      getPassword(): string | null;
+      deletePassword(): boolean;
+    };
+  };
+  const probe = new Entry('agent-manager', `__agentman_keychain_probe_${process.pid}__`);
+  probe.setPassword('probe');
+  const readBack = probe.getPassword();
+  try { probe.deletePassword(); } catch {}
+  keychainAvailable = readBack === 'probe';
 } catch {
   keychainAvailable = false;
 }
